@@ -11,7 +11,7 @@ use tui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::{structs::{Msg, ConnectionRequest, MsgType, MessageWrapper}, config::Config};
+use crate::{structs::{ServerMsg, ConnectionRequest, ClientMessage}, config::Config};
 
 pub const COLOR_INFO: Color = Color::LightBlue;
 pub const COLOR_ERR: Color = Color::LightRed;
@@ -35,7 +35,7 @@ impl Client {
 
 struct App {
 	input: String,
-	messages: Vec<Msg>
+	messages: Vec<ServerMsg>
 }
 
 impl Default for App {
@@ -50,7 +50,8 @@ impl Default for App {
 pub struct Parsed {
     should_print: bool,
     content: String,
-    color: Color
+    color: Color,
+    timestamp: DateTime<Utc>
 }
 
 impl Default for Parsed {
@@ -58,22 +59,22 @@ impl Default for Parsed {
         Parsed {
             should_print: false,
             content: String::new(),
-            color: Color::White
+            color: Color::White,
+            timestamp: Utc::now()
         }
     }
 }
 
 fn request_connection(username: &str, room: String, stream: &mut TcpStream) -> Result<(), Box<dyn Error>> {
-    let request = ConnectionRequest {
+    // let request = ConnectionRequest {
+    //     username: username.to_string(),
+    //     room: room
+    // };
+    // let serialized_request = serde_json::to_string(&request)?;
+
+    let request_string = serde_json::to_string(&ClientMessage::ConnectionRequest {
         username: username.to_string(),
-        room: room
-    };
-
-    let serialized_request = serde_json::to_string(&request)?;
-
-    let request_string = serde_json::to_string(&MessageWrapper {
-        msg_type: MsgType::ConnectionRequest,
-        msg: serialized_request
+        room
     })?;
 
     stream.write_all(&size_of_val(request_string.as_bytes()).to_be_bytes())?;
@@ -82,13 +83,11 @@ fn request_connection(username: &str, room: String, stream: &mut TcpStream) -> R
 }
 
 // TODO implement config files
-pub fn start(addr: String, username: String, config: Config) -> Result<(), Box<dyn Error>> {
+pub fn start(addr: String, username: &str, config: Config) -> Result<(), Box<dyn Error>> {
 	ctrlc::set_handler(move || {
 		println!("Exiting...");
 		quit();
 	}).expect("Failed to set ctrlc handler");
-
-    let username: &str = &username;
 
 	let client = Arc::new(Mutex::new(Client::new(username.to_string())));
 
@@ -96,16 +95,16 @@ pub fn start(addr: String, username: String, config: Config) -> Result<(), Box<d
 	stream.set_nonblocking(true)?;
 
 	let stdout = io::stdout();
-	
+
     let backend = CrosstermBackend::new(stdout);
 	let mut terminal = Terminal::new(backend)?;
 
 	// let events = Events::new();
 
 	let app = Arc::new(Mutex::new(App::default()));
-	
-    let (tx, rx) = mpsc::channel::<Msg>();
-    let (tx_i, rx_i) = mpsc::channel::<Msg>();
+
+    let (tx, rx) = mpsc::channel::<ClientMessage>();
+    let (tx_i, rx_i) = mpsc::channel::<ClientMessage>();
 
     let shared_tx = Arc::new(Mutex::new(tx));
 
@@ -114,14 +113,14 @@ pub fn start(addr: String, username: String, config: Config) -> Result<(), Box<d
     request_connection(username, String::from("_default"), &mut stream)?;
 
     thread::spawn(move || loop {
-		let mut buf_sz = [0; std::mem::size_of::<usize>()];
+		let mut buf_sz = [0; 32];
 		match stream.read_exact(&mut buf_sz) {
 			Ok(_) => {
 				let json_sz = usize::from_be_bytes(buf_sz);
                 let mut msg_buf: Vec<u8> = vec![0; json_sz];
                 match stream.read_exact(&mut msg_buf){
                     Ok(_) => {
-                        let msg: Msg = serde_json::from_str(String::from_utf8(msg_buf).unwrap().as_str()).unwrap();
+                        let msg: ClientMessage = serde_json::from_str(String::from_utf8(msg_buf).unwrap().as_str()).unwrap();
                         tx_i.send(msg).unwrap();
                     },
                     Err(ref err) if err.kind() == ErrorKind::WouldBlock => (),
@@ -160,8 +159,9 @@ pub fn start(addr: String, username: String, config: Config) -> Result<(), Box<d
             let mut app_t = app.lock().unwrap();
             match rx_i.try_recv() {
                 Ok(msg) => {
-                    if msg.sender != client.lock().unwrap().name {
-                        app_t.messages.push(msg);
+                    let deserialized_msg: ServerMsg = serde_json::from_str(&msg.to_string()).unwrap();
+                    if deserialized_msg.sender != client.lock().unwrap().name {
+                        app_t.messages.push(deserialized_msg);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => (),
@@ -210,7 +210,7 @@ pub fn start(addr: String, username: String, config: Config) -> Result<(), Box<d
         })?;
 
         let mut app_t = app.lock().unwrap();
-        
+
         // Handle input
         match read()? {
             Event::Key(event) => {
@@ -221,7 +221,7 @@ pub fn start(addr: String, username: String, config: Config) -> Result<(), Box<d
                         let parse = parse_message(msg, shared_tx.lock().unwrap(), client.lock().unwrap());
                         if parse.should_print {
                             let cl = client.lock().unwrap();
-                            app_t.messages.push(Msg{sender: (&cl.name).to_string(), content: parse.content, color: parse.color, timestamp: Utc::now()});
+                            app_t.messages.push(ServerMsg{sender: (&cl.name).to_string(), content: parse.content, color: parse.color, timestamp: Utc::now()});
                         }
                     },
                     KeyCode::Backspace => {
@@ -242,7 +242,7 @@ pub fn start(addr: String, username: String, config: Config) -> Result<(), Box<d
     Ok(())
 }
 
-fn parse_message(msg: String, tx: MutexGuard<mpsc::Sender<Msg>>, mut client: MutexGuard<Client>) -> Parsed {
+fn parse_message(msg: String, tx: MutexGuard<mpsc::Sender<ClientMessage>>, mut client: MutexGuard<Client>) -> Parsed {
     let msg = msg.trim().to_string();
     if msg.starts_with('/') {
         let msg: &str = msg[1..].as_ref();
@@ -254,7 +254,8 @@ fn parse_message(msg: String, tx: MutexGuard<mpsc::Sender<Msg>>, mut client: Mut
                 Parsed {
                     should_print: true,
                     content: format!("Available commands: /help, /nick <nickname>, /color <color>"),
-                    color: COLOR_INFO
+                    color: COLOR_INFO,
+                    timestamp: Utc::now()
                 }
             } else {
                 match cmd[1] {
@@ -262,21 +263,26 @@ fn parse_message(msg: String, tx: MutexGuard<mpsc::Sender<Msg>>, mut client: Mut
                         Parsed {
                             should_print: true,
                             content: format!("Usage of nick: /nick <nickname>"),
-                            color: COLOR_INFO
+                            color: COLOR_INFO,
+                            timestamp: Utc::now()
+
                         }
                     },
                     "color" => {
                         Parsed {
                             should_print: true,
                             content: format!("Available colors: {}", COLORS.join(", ")),
-                            color: COLOR_INFO
+                            color: COLOR_INFO,
+                            timestamp: Utc::now()
+
                         }
                     },
                     _ => {
                         Parsed {
                             should_print: true,
                             content: format!("Available commands: /help, /nick <nickname>, /color <color>"),
-                            color: COLOR_INFO
+                            color: COLOR_INFO,
+                            timestamp: Utc::now()
                         }
                     }
                 }
@@ -287,7 +293,8 @@ fn parse_message(msg: String, tx: MutexGuard<mpsc::Sender<Msg>>, mut client: Mut
                 return Parsed {
                     should_print: true,
                     content: format!("Incorrect usage of command! /nick <name>"),
-                    color: COLOR_ERR
+                    color: COLOR_ERR,
+                    timestamp: Utc::now()
                 }
             }
             let arg = cmd[1];
@@ -295,14 +302,16 @@ fn parse_message(msg: String, tx: MutexGuard<mpsc::Sender<Msg>>, mut client: Mut
             return Parsed {
                 should_print: true,
                 content: format!("Changed name to: {}", &client.name),
-                color: COLOR_INFO
+                color: COLOR_INFO,
+                timestamp: Utc::now()
             }
         }
         "info" => {
             return Parsed {
                 should_print: true,
                 content: (*client.name).to_string(),
-                color: COLOR_INFO
+                color: COLOR_INFO,
+                timestamp: Utc::now()
             }
         }
         "open" => todo!(),
@@ -311,7 +320,8 @@ fn parse_message(msg: String, tx: MutexGuard<mpsc::Sender<Msg>>, mut client: Mut
                 return Parsed {
                     should_print: true,
                     content: format!("Incorrect usage of command! /remote-color <color>"),
-                    color: COLOR_ERR
+                    color: COLOR_ERR,
+                    timestamp: Utc::now()
                 }
             }
             let arg = cmd[1];
@@ -331,6 +341,7 @@ fn parse_message(msg: String, tx: MutexGuard<mpsc::Sender<Msg>>, mut client: Mut
                 should_print: true,
                 content: out_str,
                 color,
+                timestamp: Utc::now()
             }
         }
         "local-color" => {
@@ -338,7 +349,8 @@ fn parse_message(msg: String, tx: MutexGuard<mpsc::Sender<Msg>>, mut client: Mut
                 return Parsed {
                     should_print: true,
                     content: String::from("Incorrect usage of command! /local-color <color>"),
-                    color: COLOR_ERR
+                    color: COLOR_ERR,
+                    timestamp: Utc::now()
                 }
             }
             let arg = cmd[1];
@@ -358,26 +370,33 @@ fn parse_message(msg: String, tx: MutexGuard<mpsc::Sender<Msg>>, mut client: Mut
                 should_print: true,
                 content: out_str,
                 color,
+                timestamp: Utc::now()
             }
         }
         _ => {
             Parsed {
                 should_print: true,
                 content: String::from("Unknown command. Try /help"),
-                color: COLOR_ERR
+                color: COLOR_ERR,
+                timestamp: Utc::now()
             }
         }
     }
     } else {
-        tx.send(Msg{content: msg.clone().to_owned(), 
-            sender: (*client.name).to_string().to_owned(), 
-            color: client.remote_color, 
-            timestamp: Utc::now()})
-            .unwrap();
+        // tx.send(
+        //     Msg{content: msg.clone().to_owned(),
+        //     sender: (*client.name).to_string().to_owned(),
+        //     color: client.remote_color,
+        //     timestamp: Utc::now()}
+        // ).unwrap();
+
+        tx.send(ClientMessage::Message(msg.clone())).unwrap();
+
         Parsed {
             should_print: true,
             content: msg,
-            color: client.local_color
+            color: client.local_color,
+            timestamp: Utc::now()
         }
     }
 }
