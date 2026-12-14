@@ -1,8 +1,35 @@
-use std::{collections::{HashMap, HashSet}, fmt::Display, net::{SocketAddr, TcpStream}, path::PrefixComponent};
+use std::{collections::{HashMap, HashSet}, fmt::Display, io::{self, Read, Write}, net::{SocketAddr, TcpStream}, path::PrefixComponent};
 
 use chrono::{DateTime, Utc};
 use serde::{Serialize, Deserialize};
 use tui::style::Color;
+
+pub const MAX_FRAME: usize = 64 * 1024;
+
+pub fn write_frame(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
+	if data.len() > MAX_FRAME {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "message too large"));
+	}
+
+	let mut frame = Vec::with_capacity(4 + data.len());
+	frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
+	frame.extend_from_slice(data);
+	stream.write_all(&frame)
+}
+
+pub fn read_frame(stream: &mut impl Read) -> io::Result<Vec<u8>> {
+	let mut len_buf = [0u8; 4];
+	stream.read_exact(&mut len_buf)?;
+
+	let len = u32::from_be_bytes(len_buf) as usize;
+	if len > MAX_FRAME {
+		return Err(io::Error::new(io::ErrorKind::InvalidData, "message too large"));
+	}
+
+	let mut data = vec![0; len];
+	stream.read_exact(&mut data)?;
+	Ok(data)
+}
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum ClientMessage {

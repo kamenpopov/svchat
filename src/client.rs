@@ -1,6 +1,6 @@
-use std::{error::Error, io::{self, ErrorKind, Read, Write}, mem::size_of_val, net::TcpStream, process::exit, sync::{Arc, Mutex, MutexGuard, mpsc}, thread::{self, sleep}, time::{Duration}};
+use std::{error::Error, io, net::TcpStream, process::exit, sync::{Arc, Mutex, MutexGuard, mpsc}, thread, time::Duration};
 use chrono::{DateTime, Local, Utc};
-use crossterm::{self, event::{KeyCode, read, Event}};
+use crossterm::{self, event::{Event, KeyCode, KeyModifiers, poll, read}};
 use tui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout},
@@ -11,7 +11,7 @@ use tui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::{structs::{ServerMsg, ConnectionRequest, ClientMessage}, config::Config};
+use crate::{structs::{ServerMsg, ConnectionRequest, ClientMessage, read_frame, write_frame}, config::Config};
 
 pub const COLOR_INFO: Color = Color::LightBlue;
 pub const COLOR_ERR: Color = Color::LightRed;
@@ -77,8 +77,7 @@ fn request_connection(username: &str, room: String, stream: &mut TcpStream) -> R
         room
     })?;
 
-    stream.write_all(&size_of_val(request_string.as_bytes()).to_be_bytes())?;
-    stream.write_all(request_string.as_bytes())?;
+    write_frame(stream, request_string.as_bytes())?;
     return Ok(());
 }
 
@@ -92,7 +91,6 @@ pub fn start(addr: String, username: &str, config: Config) -> Result<(), Box<dyn
 	let client = Arc::new(Mutex::new(Client::new(username.to_string())));
 
 	let mut stream = TcpStream::connect(addr).expect("Failed to connect to server.");
-	stream.set_nonblocking(true)?;
 
 	let stdout = io::stdout();
 
@@ -104,7 +102,7 @@ pub fn start(addr: String, username: &str, config: Config) -> Result<(), Box<dyn
 	let app = Arc::new(Mutex::new(App::default()));
 
     let (tx, rx) = mpsc::channel::<ClientMessage>();
-    let (tx_i, rx_i) = mpsc::channel::<ClientMessage>();
+    let (tx_i, rx_i) = mpsc::channel::<ServerMsg>();
 
     let shared_tx = Arc::new(Mutex::new(tx));
 
@@ -112,61 +110,43 @@ pub fn start(addr: String, username: &str, config: Config) -> Result<(), Box<dyn
     // TODO this should default to _default, but otherwise should use last joined room or specified in :open command
     request_connection(username, String::from("_default"), &mut stream)?;
 
+    let mut read_stream = stream.try_clone()?;
     thread::spawn(move || loop {
-		let mut buf_sz = [0; 32];
-		match stream.read_exact(&mut buf_sz) {
-			Ok(_) => {
-				let json_sz = usize::from_be_bytes(buf_sz);
-                let mut msg_buf: Vec<u8> = vec![0; json_sz];
-                match stream.read_exact(&mut msg_buf){
-                    Ok(_) => {
-                        let msg: ClientMessage = serde_json::from_str(String::from_utf8(msg_buf).unwrap().as_str()).unwrap();
-                        tx_i.send(msg).unwrap();
-                    },
-                    Err(ref err) if err.kind() == ErrorKind::WouldBlock => (),
-                    Err(_) => {
-                        println!("Error while reading json data from server");
-                        break;
-                    }
+        match read_frame(&mut read_stream) {
+            Ok(frame) => {
+                let msg: ServerMsg = serde_json::from_slice(&frame).unwrap();
+                if tx_i.send(msg).is_err() {
+                    break;
                 }
-			},
-            Err(ref err) if err.kind() == ErrorKind::WouldBlock => (),
-    		Err(_) => {
-				println!("Connection with server was severed!");
-				break;
-			}
-		}
-
-        match rx.try_recv() {
-            Ok(msg) => {
-                let outbound_json = serde_json::to_string(&msg).unwrap();
-
-				let outbound = outbound_json.as_bytes();
-
-                stream.write_all(&size_of_val(outbound).to_be_bytes()).unwrap();
-                stream.write_all(&outbound).unwrap();
             },
-            Err(mpsc::TryRecvError::Empty) => (),
-            Err(mpsc::TryRecvError::Disconnected) => break
+            Err(_) => {
+                println!("Connection with server was severed!");
+                break;
+            }
         }
-        sleep(Duration::from_millis(100));
-	});
+    });
+
+    thread::spawn(move || {
+        for msg in rx {
+            let outbound_json = serde_json::to_string(&msg).unwrap();
+            if write_frame(&mut stream, outbound_json.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
 
     terminal.clear().unwrap();
 
     loop {
-		terminal.draw(|f| {
+        {
             let mut app_t = app.lock().unwrap();
-            match rx_i.try_recv() {
-                Ok(msg) => {
-                    let deserialized_msg: ServerMsg = serde_json::from_str(&msg.to_string()).unwrap();
-                    if deserialized_msg.sender != client.lock().unwrap().name {
-                        app_t.messages.push(deserialized_msg);
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => (),
-                Err(mpsc::TryRecvError::Disconnected) => return
+            while let Ok(msg) = rx_i.try_recv() {
+                app_t.messages.push(msg);
             }
+        }
+
+		terminal.draw(|f| {
+            let app_t = app.lock().unwrap();
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .margin(0)
@@ -191,9 +171,11 @@ pub fn start(addr: String, username: &str, config: Config) -> Result<(), Box<dyn
                 // Move one line down, from the border to the input line
                 chunks[1].y //+ 1,
             );
+            let first_visible = app_t.messages.len().saturating_sub(chunks[0].height as usize);
             let messages: Vec<ListItem> = app_t
                 .messages
                 .iter()
+                .skip(first_visible)
                 .enumerate()
                 .map(|(_i, m)| {
                     let style = Style::default().fg(m.color);
@@ -212,29 +194,31 @@ pub fn start(addr: String, username: &str, config: Config) -> Result<(), Box<dyn
         let mut app_t = app.lock().unwrap();
 
         // Handle input
-        match read()? {
-            Event::Key(event) => {
-                match event.code {
-                    KeyCode::Char('c') => break,
-                    KeyCode::Enter => {
-                        let msg = app_t.input.drain(..).collect();
-                        let parse = parse_message(msg, shared_tx.lock().unwrap(), client.lock().unwrap());
-                        if parse.should_print {
-                            let cl = client.lock().unwrap();
-                            app_t.messages.push(ServerMsg{sender: (&cl.name).to_string(), content: parse.content, color: parse.color, timestamp: Utc::now()});
+        if poll(Duration::from_millis(50))? {
+            match read()? {
+                Event::Key(event) => {
+                    match event.code {
+                        KeyCode::Char('c') if event.modifiers.contains(KeyModifiers::CONTROL) => break,
+                        KeyCode::Enter => {
+                            let msg = app_t.input.drain(..).collect();
+                            let parse = parse_message(msg, shared_tx.lock().unwrap(), client.lock().unwrap());
+                            if parse.should_print {
+                                let cl = client.lock().unwrap();
+                                app_t.messages.push(ServerMsg{sender: (&cl.name).to_string(), content: parse.content, color: parse.color, timestamp: Utc::now()});
+                            }
+                        },
+                        KeyCode::Backspace => {
+                            app_t.input.pop();
+                        },
+                        KeyCode::Char(c) => {
+                            app_t.input.push(c);
                         }
-                    },
-                    KeyCode::Backspace => {
-                        app_t.input.pop();
-                    },
-                    KeyCode::Char(c) => {
-                        app_t.input.push(c);
+                        _ => {}
                     }
-                    _ => {}
-                }
-            },
-            Event::Mouse(_event) => {},
-            Event::Resize(_w, _h) => {}
+                },
+                Event::Mouse(_event) => {},
+                Event::Resize(_w, _h) => {}
+            }
         }
 	}
     terminal.clear().unwrap();
